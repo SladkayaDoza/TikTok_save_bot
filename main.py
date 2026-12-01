@@ -282,6 +282,12 @@ TWITTER_STATUS_REGEX = re.compile(
     r'https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/(?:[^/\s]+/)?status(?:es)?/(\d+)'
 )
 
+# Пост Instagram (фото, карусель или одиночное видео); рилсы /reel/ сюда не входят —
+# это всегда видео, их сразу качает yt-dlp
+INSTAGRAM_POST_REGEX = re.compile(
+    r'https?://(?:www\.)?instagram\.com/(?:[^/\s]+/)?p/([\w-]+)'
+)
+
 # Лимит Bot API на загрузку файла — 50 МБ, оставляем запас
 MAX_UPLOAD_BYTES = 45 * 1024 * 1024
 
@@ -907,6 +913,124 @@ async def analyze_tiktok_content(url: str, output_path: str | None = None) -> Ti
     return result
 
 
+def _ig_best_image(entry: dict) -> str | None:
+    """Самая большая картинка из thumbnails yt-dlp.
+
+    Размер записан в ссылке (stp=..._s1080x1080_...); ссылка без размера —
+    оригинал, он крупнее всех.
+    """
+    best_url, best_side = None, -1
+    for t in entry.get("thumbnails") or []:
+        u = t.get("url")
+        if not u:
+            continue
+        m = re.search(r"stp=[^&]*?_s(\d+)x(\d+)", u)
+        side = max(int(m.group(1)), int(m.group(2))) if m else 10 ** 6
+        if side > best_side:
+            best_url, best_side = u, side
+    return best_url or entry.get("thumbnail")
+
+
+def _ig_best_video(entry: dict) -> str | None:
+    """Прямая mp4-ссылка со звуком (прогрессивный формат), влезающая в лимит."""
+    progressive = [
+        f for f in entry.get("formats") or []
+        if f.get("url") and f.get("vcodec") not in (None, "none")
+        and f.get("acodec") not in (None, "none")
+        and (f.get("protocol") or "https").startswith("http")
+    ]
+    progressive.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+    for f in progressive:
+        size = f.get("filesize") or f.get("filesize_approx") or 0
+        if not size or size < MAX_UPLOAD_BYTES:
+            return f["url"]
+    return None
+
+
+# Протухшие куки Instagram дают HTTP 400 на каждый запрос. Если без кук
+# сработало, а с ними нет — час не тратим на них лишний запрос
+_ig_cookies_bad_until = 0.0
+
+
+def _ig_extract_info(url: str) -> dict | None:
+    """Данные о посте через yt-dlp без скачивания. Фото-посты yt-dlp видео
+    не отдаёт («No video formats found»), но картинки лежат в thumbnails."""
+    global _ig_cookies_bad_until
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True,
+        "ignore_no_formats_error": True,
+    }
+    cookies_path = os.path.abspath("cookies.txt")
+    use_cookies = os.path.exists(cookies_path) and time.monotonic() >= _ig_cookies_bad_until
+    attempts = [{**opts, "cookiefile": cookies_path}, opts] if use_cookies else [opts]
+    for attempt_opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if use_cookies and "cookiefile" not in attempt_opts:
+                _ig_cookies_bad_until = time.monotonic() + 3600
+                logging.warning("Instagram: без кук сработало, а с ними нет — "
+                                "cookies.txt протух, час не используем его")
+            return info
+        except Exception as e:
+            logging.warning(f"Instagram extract ({'с куками' if 'cookiefile' in attempt_opts else 'без кук'}): {e}")
+    return None
+
+
+async def analyze_instagram_content(url: str) -> TikTokContent:
+    """Пост Instagram: фото, карусель (фото и видео вперемешку) или одно видео.
+
+    Фото и карусели скачиваем сами и отдаём альбомом. Пост из одного видео
+    возвращаем как "unknown" — его как обычно скачает yt-dlp.
+    """
+    result = TikTokContent(via="instagram")
+    info = await asyncio.to_thread(_ig_extract_info, url)
+    if not info:
+        return result
+
+    entries = [e for e in (info.get("entries") or [info]) if e]
+    has_video = [bool(e.get("formats")) for e in entries]
+    if len(entries) == 1 and has_video[0]:
+        return result  # обычное видео — пусть качает yt-dlp
+
+    # Скачиваем всё параллельно, порядок карусели сохраняем
+    async def fetch(index: int, entry: dict) -> str | None:
+        if entry.get("formats"):
+            path = os.path.join(TEMP_DIR, f"igvid_{uuid.uuid4()}.mp4")
+            video_url = _ig_best_video(entry)
+            if video_url and await download_video_direct(video_url, path):
+                return path
+            # Обычно у Instagram только DASH (видео и звук отдельно) — склеивает yt-dlp
+            try:
+                await asyncio.wait_for(asyncio.to_thread(
+                    download_video, url, path, 2, index + 1), timeout=180)
+            except Exception as e:
+                logging.warning(f"Instagram: элемент {index + 1} не скачался: {e}")
+                return None
+            return path if _looks_like_video(path) else None
+        image_url = _ig_best_image(entry)
+        if not image_url:
+            return None
+        paths = await _download_image_list([image_url], "instagram")
+        return paths[0] if paths else None
+
+    results = await asyncio.gather(*(fetch(i, e) for i, e in enumerate(entries)))
+    result.photo_paths = [p for p in results if p]
+    result.photo_total = len(entries)
+    result.content_type = "photos"
+    result.direct_url = _ig_best_image(entries[0])
+    logging.info(f"Instagram post: {len(result.photo_paths)}/{len(entries)} файлов "
+                 f"({sum(has_video)} видео)")
+    return result
+
+
+def _album_media(path: str, **kwargs):
+    """InputMedia для альбома: видео или фото — по расширению файла."""
+    if path.lower().endswith((".mp4", ".mov", ".webm")):
+        return InputMediaVideo(media=FSInputFile(path), supports_streaming=True, **kwargs)
+    return InputMediaPhoto(media=FSInputFile(path), **kwargs)
+
+
 def _pick_twitter_mp4(video: dict) -> str | None:
     """Лучшее mp4 из вариантов твита, которое влезает в лимит Telegram."""
     duration = float(video.get("duration") or 0)
@@ -1030,7 +1154,8 @@ async def cmd_disable(message: Message):
         )
     await send_rich_message(message.chat.id, html, reply_to_message_id=message.message_id)
 
-def download_video(url: str, output_path: str, max_retries: int = 3):
+def download_video(url: str, output_path: str, max_retries: int = 3,
+                   playlist_item: int = 1):
     """Скачивает видео с retry-логикой для обхода временных ошибок TikTok."""
     import time
     cookies_path = os.path.abspath("cookies.txt")
@@ -1043,9 +1168,10 @@ def download_video(url: str, output_path: str, max_retries: int = 3):
         'merge_output_format': 'mp4',
         # В твите (и плейлисте) может быть несколько видео — берём первое,
         # иначе они перезапишут друг друга в одном outtmpl
-        'playlist_items': '1',
+        'playlist_items': str(playlist_item),
         'noplaylist': True,
         'quiet': True,
+        'noprogress': True,  # полоски [download] 12% засоряли лог
         'no_warnings': True,
         # YouTube требует JS-рантайм для решения n-challenge (иначе форматы
         # отбрасываются и падаем в "Requested format is not available").
@@ -1209,6 +1335,7 @@ async def process_url(message: Message, url: str):
 
     is_tiktok = bool(TIKTOK_URL_REGEX.match(url))
     is_twitter = bool(TWITTER_STATUS_REGEX.match(url))
+    is_instagram_post = bool(INSTAGRAM_POST_REGEX.match(url))
     # Короткая ссылка vt./vm.tiktok.com: раскрываем сами (~0.3 с) — так ID
     # известен сразу (дубликат и кэш срабатывают до tikwm), а tikwm
     # по полной ссылке отвечает быстрее.
@@ -1227,8 +1354,8 @@ async def process_url(message: Message, url: str):
     if is_tiktok and not extract_video_source_id(url):
         url = await resolve_tiktok_short_url(url)
         mark("resolve")
-    elif is_tiktok:
-        # Хвост ?_r=1&u_code=...&share_link_id=... — трекинг шаринга, он не нужен
+    elif is_tiktok or "instagram.com/" in url:
+        # Хвост ?_r=1&u_code=... (TikTok), ?igsh=/?cnvx= (Instagram) — трекинг шаринга
         url = url.split("?")[0]
 
     domain = get_domain_name(url)
@@ -1341,7 +1468,7 @@ async def process_url(message: Message, url: str):
             except Exception as cache_err:
                 logging.warning(f"Cached file_id failed for {video_source_id}: {cache_err}")
 
-        if is_tiktok or is_twitter:
+        if is_tiktok or is_twitter or is_instagram_post:
             _bg_status((
                     "<h3>📥 Загрузка медиа</h3>\n"
                     "<p>Статус: 🔍 <b>Определение типа контента...</b></p>\n"
@@ -1350,10 +1477,12 @@ async def process_url(message: Message, url: str):
 
             if is_tiktok:
                 content = await analyze_tiktok_content(url, output_path)
-            else:
+            elif is_twitter:
                 content = await analyze_twitter_content(url)
+            else:
+                content = await analyze_instagram_content(url)
             direct_url_to_save = content.direct_url
-            mark(content.via or ("tikwm" if is_tiktok else "fxtwitter"))
+            mark(content.via or ("tikwm" if is_tiktok else "fxtwitter" if is_twitter else "instagram"))
 
             # Если API дал video_source_id (работает для коротких ссылок vm.tiktok.com)
             if not video_source_id and content.video_source_id:
@@ -1378,16 +1507,15 @@ async def process_url(message: Message, url: str):
                         caption_parts.append(shame_caption)
                     if content.photo_total > len(photo_files):
                         caption_parts.append(
-                            f"⚠️ Скачалось {len(photo_files)} из {content.photo_total} фото"
+                            f"⚠️ Скачалось {len(photo_files)} из {content.photo_total}"
                         )
                     photo_caption = "\n\n".join(caption_parts) or None
 
                     if len(photo_files) == 1:
-                        photo = FSInputFile(photo_files[0])
                         await _flush_status()
                         edited = await bot.edit_message_media(
-                            media=InputMediaPhoto(
-                                media=photo,
+                            media=_album_media(
+                                photo_files[0],
                                 caption=photo_caption,
                                 parse_mode="HTML" if photo_caption else None,
                             ),
@@ -1405,12 +1533,10 @@ async def process_url(message: Message, url: str):
                             chunks[-2], chunks[-1] = chunks[-2][:-1], chunks[-2][-1:] + chunks[-1]
                         await _flush_status()
                         for chunk_index, chunk in enumerate(chunks):
-                            media_group = [InputMediaPhoto(media=FSInputFile(p)) for p in chunk]
+                            media_group = [_album_media(p) for p in chunk]
                             if chunk_index == 0 and photo_caption:
-                                media_group[0] = InputMediaPhoto(
-                                    media=FSInputFile(chunk[0]),
-                                    caption=photo_caption,
-                                    parse_mode="HTML",
+                                media_group[0] = _album_media(
+                                    chunk[0], caption=photo_caption, parse_mode="HTML",
                                 )
                             if chunk_index > 0:
                                 await asyncio.sleep(1)  # не упираться в флуд-лимит
@@ -1436,7 +1562,9 @@ async def process_url(message: Message, url: str):
                         # и finally ниже уже ничего не найдёт по этому пути.
                         await _after_send(
                             message.chat.id, rec_id, sent_message_id,
-                            photo_files[0], kind="image", tg_file_id=tg_file_id, tg_file_type=tg_file_type,
+                            photo_files[0],
+                            kind="video" if photo_files[0].lower().endswith(".mp4") else "image",
+                            tg_file_id=tg_file_id, tg_file_type=tg_file_type,
                         )
                     return  # Успешно отправили фото — выходим
 
