@@ -40,9 +40,10 @@ except ImportError:  # pragma: no cover
 
 import transcription
 from database import (
-    enqueue_embedding, get_embedding_stats, get_embedding_vector,
-    get_month_spend, load_embeddings, mark_job_failed, mark_job_skipped,
-    next_pending_job, reset_stuck_jobs, save_embedding_result,
+    MAX_EMBED_ATTEMPTS, backup_before_reindex, enqueue_embedding,
+    get_embedding_stats, get_embedding_vector, get_month_spend,
+    load_embeddings, load_stale_embeddings, mark_job_failed, mark_job_skipped,
+    next_pending_job, reset_stuck_jobs, save_embedding_result, save_reindexed,
 )
 
 log = logging.getLogger(__name__)
@@ -56,7 +57,14 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 EMBED_MODEL = os.getenv("EMBED_MODEL", "google/gemini-embedding-2")
 EMBED_DIM = int(os.getenv("EMBED_DIM", "768"))       # Матрёшка: 128..3072
-VLM_MODEL = os.getenv("VLM_MODEL", "google/gemini-3.5-flash-lite")
+# Описание кадров — ~95% стоимости ролика. Замер 19.12.2026 (19 роликов по два
+# прогона, 327 + 18 запросов среди 1150 документов): Muse Ember 1.1 по поиску
+# неотличим от gemini-3.5-flash-lite, а стоит $0.0003 за ролик против $0.0019.
+# Проверены и отклонены: gpt-6-luna (поиск хуже), qwen3.8-flash (пропускает
+# главное действие, дороже Ember).
+VLM_MODEL = os.getenv("VLM_MODEL", "meta/muse-ember-1.1")
+# Кому отдать ролик, если основная модель недоступна или ответила не карточкой
+VLM_FALLBACK_MODEL = os.getenv("VLM_FALLBACK_MODEL", "google/gemini-3.5-flash-lite")
 VLM_FRAMES = int(os.getenv("VLM_FRAMES", "4"))
 FRAME_MAX_EDGE = 768
 
@@ -79,17 +87,18 @@ MONTHLY_LIMIT_USD = float(os.getenv("EMBED_MONTHLY_LIMIT_USD", "5.0"))
 
 # Порог автоматического уведомления о похожем видео при отправке.
 # 1.0 = практически никогда (косинус до единицы не дотягивает даже у копий).
-# Понизь до ~0.85, чтобы бот начал сам подписывать «похоже на это».
+# Понизь до ~0.90, чтобы бот начал сам подписывать «похоже на это».
 SIMILAR_NOTIFY_THRESHOLD = float(os.getenv("EMBED_SIMILAR_THRESHOLD", "1.0"))
 
 FIND_TOP_N = 5
 
-# Порог подобран замером на 327 запросах ПОСЛЕ снятия общей компоненты (см.
-# _postprocess): 0.20 глушит 9 бессмысленных запросов из 20 ценой 0.3%
-# правильных ответов. Честного «ничего не найдено» на этой шкале не существует —
-# классы правильных и мусорных ответов перекрываются, — так что это отсечка
-# заведомого мусора, а не гарантия.
-FIND_MIN_SCORE = float(os.getenv("EMBED_FIND_MIN_SCORE", "0.20"))
+# Порог подобран замером на 495 запросах среди 1150 документов, с префиксами и
+# после снятия общей компоненты: 0.40 глушит 11 бессмысленных запросов из 20
+# ценой 3% правильных ответов. Честного «ничего не найдено» на этой шкале не
+# существует — классы правильных и мусорных ответов перекрываются, — так что
+# это отсечка заведомого мусора, а не гарантия.
+# До появления префиксов шкала была ниже, и тот же смысл имело значение 0.20.
+FIND_MIN_SCORE = float(os.getenv("EMBED_FIND_MIN_SCORE", "0.40"))
 
 # Константа модели для снятия общей (анизотропной) компоненты векторов.
 # Файл лежит рядом с этим модулем; без него поиск работает, но заметно хуже.
@@ -310,18 +319,36 @@ def _postprocess(vector: np.ndarray) -> np.ndarray:
     return _l2_normalize(vector - mu)
 
 
+# Префиксы из документации Google: модель обучена различать запрос и документ,
+# а поле task_type молча игнорирует. Замер: +3..4 п.п. recall@1.
+# ТОЛЬКО ПАРОЙ: запрос с префиксом против документов без него роняет
+# recall@1 с 0.68 до 0.27. Поэтому префикс входит в vector_recipe().
+_TASK_PREFIXES = {
+    "google/gemini-embedding-2": {
+        "query": "task: search result | query: ",
+        "document": "title: none | text: ",
+    },
+}
+
+
 def vector_recipe() -> str:
     """Как именно получен вектор — пишется в БД рядом с ним.
 
     Векторы, посчитанные по разным рецептам, между собой несравнимы, поэтому
     индекс обязан их различать: иначе поиск молча выдаёт мусор.
     """
-    base = f"{EMBED_MODEL}@{EMBED_DIM}"
-    return f"{base}+mu1" if _get_mu() is not None else base
+    recipe = f"{EMBED_MODEL}@{EMBED_DIM}"
+    if _get_mu() is not None:
+        recipe += "+mu1"
+    if EMBED_MODEL in _TASK_PREFIXES:
+        recipe += "+p1"
+    return recipe
 
 
-def embed_texts(texts: list[str]) -> tuple[list[np.ndarray], float]:
+def embed_texts(texts: list[str], task: str = "document") -> tuple[list[np.ndarray], float]:
     """Список текстов -> (список векторов, суммарная стоимость).
+
+    task: "document" для роликов, "query" для поисковых запросов.
 
     OpenRouter принимает массив строк одним запросом, и батчевый вектор
     побитово совпадает с одиночным — так что несколько текстов дешевле и
@@ -332,6 +359,8 @@ def embed_texts(texts: list[str]) -> tuple[list[np.ndarray], float]:
     cleaned = [(t or "").strip() for t in texts]
     if not cleaned or any(not t for t in cleaned):
         raise ValueError("Пустой текст — нечего эмбеддить")
+    prefix = _TASK_PREFIXES.get(EMBED_MODEL, {}).get(task, "")
+    cleaned = [prefix + t for t in cleaned]
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY не задан")
 
@@ -395,9 +424,9 @@ def embed_texts(texts: list[str]) -> tuple[list[np.ndarray], float]:
     raise RuntimeError(f"OpenRouter embeddings недоступен: {last_error}")
 
 
-def embed_text(text: str) -> tuple[np.ndarray, float]:
+def embed_text(text: str, task: str = "document") -> tuple[np.ndarray, float]:
     """Один текст -> (вектор float32, стоимость в USD)."""
-    vectors, cost = embed_texts([text])
+    vectors, cost = embed_texts([text], task)
     return vectors[0], cost
 
 
@@ -412,7 +441,7 @@ def transcribe(audio_path: str) -> tuple[str, float]:
     Отдельная обёртка нужна, чтобы воркер не знал, кто именно распознаёт,
     и чтобы её было удобно подменять в тестах.
     """
-    return transcription.transcribe(audio_path)
+    return transcription.transcribe(audio_path, raise_unavailable=True)
 
 
 # Промпт подобран эмпирически: на независимом наборе запросов он даёт
@@ -452,13 +481,88 @@ def _caption_looks_truncated(text: str, finish_reason: str | None) -> bool:
     return sum(1 for field in _CARD_FIELDS if field in text) < 5
 
 
-def caption_frames(frames: list[str]) -> tuple[str, float]:
-    """Описание кадров через VLM. При недоступности возвращает ('', 0)."""
-    if not frames:
-        return "", 0.0
+class StepUnavailable(RuntimeError):
+    """Сервис недоступен: шаг надо повторить, а не считать «текста нет»."""
 
+    def __init__(self, message: str, cost: float = 0.0):
+        super().__init__(message)
+        self.cost = cost
+
+
+# Параметры, с которыми модели проверены. Несколько вариантов — пробуем по порядку.
+_VLM_PROFILES = {
+    # Только серверы Google: Meta раздаёт модель и сама, но кадры из личного
+    # чата и так уходят в Google, новому получателю они ни к чему.
+    "meta/muse-ember-1.1": [{
+        "reasoning": {"effort": "minimal", "exclude": True},
+        "provider": {"only": ["google-vertex"], "data_collection": "deny"},
+    }],
+    # flex — та же модель за полцены с низким приоритетом; занято — обычный тариф
+    "google/gemini-3.5-flash-lite": [
+        {"reasoning": {"effort": "low", "exclude": True}, "service_tier": "flex"},
+        {"reasoning": {"effort": "low", "exclude": True}},
+    ],
+}
+
+
+def _vlm_plan() -> list[tuple[str, dict]]:
+    """Какие модели и с какими параметрами пробовать, по порядку."""
+    plan = []
+    for model in dict.fromkeys(m for m in (VLM_MODEL, VLM_FALLBACK_MODEL) if m):
+        default = [{"reasoning": {"effort": "low", "exclude": True}}]
+        for extra in _VLM_PROFILES.get(model, default):
+            extra = dict(extra)
+            if not _VLM_SEND_REASONING:
+                extra.pop("reasoning", None)
+            plan.append((model, extra))
+    return plan
+
+
+def _caption_request(model: str, extra: dict, content: list) -> tuple[str | None, str | None, float]:
+    """Один вызов VLM -> (текст, finish_reason, стоимость). Текст None — сбой."""
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": VLM_MAX_TOKENS,
+        "temperature": 0.2,
+        "usage": {"include": True},
+        **extra,
+    }
+    try:
+        response = requests.post(
+            f"{OPENROUTER_BASE_URL}/chat/completions",
+            headers=_headers(), json=body, timeout=180,
+        )
+        if response.status_code == 400 and "reasoning" in body:
+            # Модель не принимает поле reasoning — повторяем без него
+            log.info("%s не поддерживает reasoning, повторяю без него", model)
+            body.pop("reasoning")
+            response = requests.post(
+                f"{OPENROUTER_BASE_URL}/chat/completions",
+                headers=_headers(), json=body, timeout=180,
+            )
+        if response.status_code != 200:
+            log.warning("VLM %s HTTP %s: %s", model, response.status_code, response.text[:200])
+            return None, None, 0.0
+
+        payload = response.json()
+        cost = float((payload.get("usage") or {}).get("cost") or 0.0)
+        choice = payload["choices"][0]
+        return (choice["message"].get("content") or "").strip(), choice.get("finish_reason"), cost
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as e:
+        log.warning("VLM %s недоступна: %s", model, e)
+        return None, None, 0.0
+
+
+def caption_frames(frames: list[str]) -> tuple[str, float]:
+    """Описание кадров через VLM -> (карточка, стоимость).
+
+    Если не ответила ни одна модель, бросает StepUnavailable: раньше здесь
+    возвращалась пустая строка, и ролик навсегда оставался в индексе без
+    описания, хотя сбой был временным.
+    """
     content = [{"type": "text", "text": _VLM_PROMPT}]
-    for frame in frames[:6]:
+    for frame in frames[:8]:
         try:
             with open(frame, "rb") as f:
                 b64 = base64.b64encode(f.read()).decode("ascii")
@@ -468,68 +572,27 @@ def caption_frames(frames: list[str]) -> tuple[str, float]:
             "type": "image_url",
             "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
         })
-
     if len(content) == 1:
         return "", 0.0
 
-    total_cost = 0.0
-    send_reasoning = _VLM_SEND_REASONING
-
-    # Максимум одна повторная попытка: обрыв ответа бывает, но зацикливаться
-    # на недоступном провайдере нельзя — воркер один и очередь встанет.
-    for attempt in range(2):
-        body = {
-            "model": VLM_MODEL,
-            "messages": [{"role": "user", "content": content}],
-            "max_tokens": VLM_MAX_TOKENS,
-            "temperature": 0.2,
-            "usage": {"include": True},
-        }
-        if send_reasoning:
-            # Некоторые модели (gemini-3.5-flash-lite) рассуждают всегда и
-            # съедают лимит токенов молча. Просим минимум и не возвращать его.
-            body["reasoning"] = {"effort": "low", "exclude": True}
-
-        try:
-            response = requests.post(
-                f"{OPENROUTER_BASE_URL}/chat/completions",
-                headers=_headers(), json=body, timeout=180,
-            )
-        except requests.RequestException as e:
-            log.warning("VLM недоступна: %s", e)
-            return "", total_cost
-
-        if response.status_code == 400 and send_reasoning:
-            # Модель не принимает поле reasoning — повторяем без него
-            log.info("VLM не поддерживает reasoning, повторяю без него")
-            send_reasoning = False
+    total_cost, best, answered = 0.0, "", False
+    for model, extra in _vlm_plan():
+        text, finish, cost = _caption_request(model, extra, content)
+        total_cost += cost
+        if text is None:
             continue
-
-        if response.status_code != 200:
-            log.warning("VLM HTTP %s: %s", response.status_code, response.text[:200])
-            return "", total_cost
-
-        payload = response.json()
-        total_cost += float((payload.get("usage") or {}).get("cost") or 0.0)
-
-        try:
-            choice = payload["choices"][0]
-            text = (choice["message"]["content"] or "").strip()
-            finish = choice.get("finish_reason")
-        except (KeyError, IndexError):
-            return "", total_cost
-
-        if not _caption_looks_truncated(text, finish):
+        answered = True
+        if text and not _caption_looks_truncated(text, finish):
             return text, total_cost
+        # Ответ есть, но это не полная карточка: запоминаем лучший и идём дальше
+        fields = lambda t: sum(1 for field in _CARD_FIELDS if field in t)
+        if (fields(text), len(text)) > (fields(best), len(best)):
+            best = text
+        log.info("%s: неполная карточка (finish_reason=%s, %s симв.)", model, finish, len(text))
 
-        if attempt == 0:
-            log.info("Описание оборвано (finish_reason=%s, %s симв.) — переспрашиваю",
-                     finish, len(text))
-        else:
-            log.warning("Описание оборвано повторно, беру как есть")
-            return text, total_cost
-
-    return "", total_cost
+    if not answered:
+        raise StepUnavailable("описание кадров: ни одна модель не ответила", total_cost)
+    return best, total_cost
 
 
 # =====================================================================
@@ -585,8 +648,8 @@ def load_index() -> int:
 
     if stale:
         log.warning(
-            "Пропущено %s векторов с устаревшим рецептом (текущий: %s). "
-            "Эти ролики не будут находиться, пока их не переиндексировать.",
+            "У %s векторов устаревший рецепт (текущий: %s). Эти ролики "
+            "вернутся в поиск, когда воркер пересчитает векторы — около минуты.",
             stale, current,
         )
 
@@ -665,7 +728,7 @@ def _search_vector(chat_id: int, query: np.ndarray, top_n: int,
 
 
 async def search_by_text(chat_id: int, query: str, top_n: int = FIND_TOP_N) -> list[tuple[int, float]]:
-    vector, _cost = await asyncio.to_thread(embed_text, query)
+    vector, _cost = await asyncio.to_thread(embed_text, query, "query")
     return _search_vector(chat_id, vector, top_n)
 
 
@@ -767,46 +830,49 @@ def _process_job_blocking(job: dict) -> dict:
     media_path = job["media_path"]
     kind = job.get("kind") or "video"
     work_dir = os.path.join(QUEUE_DIR, f"work_{job['id']}")
+    last_attempt = (job.get("attempts") or 0) >= MAX_EMBED_ATTEMPTS
     cost = 0.0
-    transcript, caption = "", ""
+    # None — шаг ещё не выполнен; строка (даже пустая) — выполнен и оплачен,
+    # возможно, в прошлую попытку. Второй раз за него не платим.
+    transcript, caption = job.get("transcript"), job.get("visual_caption")
 
     try:
         if not media_path or not os.path.exists(media_path):
             return {"skip": "файл не найден", "cost": 0.0}
 
         os.makedirs(work_dir, exist_ok=True)
+        info = _probe(media_path) if kind == "video" else None
 
-        if kind == "video":
-            info = _probe(media_path)
-            has_speech = False
-
+        if transcript is None and kind == "video":
             # Если распознавание не настроено — не тратим ffmpeg на аудио,
-            # has_speech остаётся False и ролик уходит на описание кадров.
+            # ролик уходит на описание кадров.
             if info["has_audio"] and transcription.is_available():
                 audio_path = os.path.join(work_dir, "audio.mp3")
-                if _extract_audio(media_path, audio_path):
-                    speech = _speech_seconds(audio_path)
-                    if speech >= MIN_SPEECH_SEC:
-                        has_speech = True
+                if (_extract_audio(media_path, audio_path)
+                        and _speech_seconds(audio_path) >= MIN_SPEECH_SEC):
+                    try:
                         transcript, asr_cost = transcribe(audio_path)
                         cost += asr_cost
+                    except transcription.TranscriptionUnavailable:
+                        if not last_attempt:
+                            raise
+                        # Описание важнее речи: не держим ролик вне поиска вечно
+                        log.warning("Видео %s: речь так и не распознана, беру без неё",
+                                    job.get("video_id"))
+            transcript = transcript or ""
 
-            # VLM зовём когда речи нет или транскрипт вышел пустым
-            want_vlm = (
-                VLM_POLICY == "always"
-                or (VLM_POLICY == "no_speech" and (not has_speech or not transcript))
-            )
-            if want_vlm and VLM_POLICY != "never":
+        # В режиме no_speech VLM зовём, когда речи нет или транскрипт пуст
+        want_vlm = VLM_POLICY == "always" or (VLM_POLICY == "no_speech" and not transcript)
+        if kind != "video":
+            want_vlm = VLM_POLICY != "never"
+        if caption is None and want_vlm:
+            if kind == "video":
                 frames = _extract_frames(media_path, work_dir, VLM_FRAMES, info["duration"])
-                if frames:
-                    caption, vlm_cost = caption_frames(frames)
-                    cost += vlm_cost
-        else:
-            if VLM_POLICY != "never":
+            else:
                 prepared = _prepare_image(media_path, os.path.join(work_dir, "image.jpg"))
-                if prepared:
-                    caption, vlm_cost = caption_frames([prepared])
-                    cost += vlm_cost
+                frames = [prepared] if prepared else []
+            caption, vlm_cost = caption_frames(frames)
+            cost += vlm_cost
 
         if not transcript and not caption:
             return {"skip": "не удалось извлечь ни речь, ни описание", "cost": cost}
@@ -823,16 +889,64 @@ def _process_job_blocking(job: dict) -> dict:
             "cost": cost,
         }
     except Exception as e:
-        # Ошибку возвращаем, а не бросаем: иначе потерялась бы стоимость уже
-        # оплаченных вызовов (Whisper/VLM могли отработать до сбоя на эмбеддинге),
-        # и месячный лимит считался бы неверно.
+        # Ошибку возвращаем, а не бросаем: иначе потерялись бы и стоимость уже
+        # оплаченных вызовов, и сами тексты — следующая попытка купила бы их снова.
         log.error("Обработка видео %s упала: %s", job.get("video_id"), e)
-        return {"error": str(e), "cost": cost}
+        return {"error": str(e), "cost": cost + getattr(e, "cost", 0.0),
+                "transcript": transcript, "caption": caption}
     finally:
         # Исходник НЕ трогаем: при временной ошибке (API лёг) задача вернётся
         # в очередь, и файл ещё понадобится. Его удаляет воркер — после успеха,
         # пропуска или явного отказа.
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# =====================================================================
+#  ПЕРЕСЧЁТ ВЕКТОРОВ ПОСЛЕ СМЕНЫ РЕЦЕПТА
+# =====================================================================
+
+REINDEX_BATCH = 32
+REINDEX_RETRY_SEC = 600
+
+
+def _reindex_batch(batch: list[dict]) -> tuple[list[np.ndarray], float]:
+    vectors, cost = embed_texts([row["doc_text"] for row in batch])
+    save_reindexed(
+        [(row["id"], v.astype(np.float32).tobytes()) for row, v in zip(batch, vectors)],
+        int(vectors[0].shape[0]), EMBED_MODEL, vector_recipe(), cost / len(batch),
+    )
+    return vectors, cost
+
+
+async def reindex_stale() -> bool:
+    """Пересчитывает векторы, посчитанные по старому рецепту. True — всё готово.
+
+    Нужны только сохранённые тексты: видео, речь и описание кадров заново не
+    оплачиваются (~$0.00006 за ролик). Каждая пачка сохраняется сразу, поэтому
+    после перезапуска пересчёт продолжится с того же места.
+    """
+    rows = await asyncio.to_thread(load_stale_embeddings, vector_recipe())
+    if not rows:
+        return True
+
+    backup = await asyncio.to_thread(backup_before_reindex)
+    log.info("Пересчитываю %s векторов под рецепт %s (копия базы: %s)",
+             len(rows), vector_recipe(), backup)
+    done, spent = 0, 0.0
+    for start in range(0, len(rows), REINDEX_BATCH):
+        batch = rows[start:start + REINDEX_BATCH]
+        try:
+            vectors, cost = await asyncio.to_thread(_reindex_batch, batch)
+        except Exception as e:
+            log.error("Пересчёт остановился на %s из %s: %s. Продолжу через %s мин.",
+                      done, len(rows), e, REINDEX_RETRY_SEC // 60)
+            return False
+        for row, vector in zip(batch, vectors):
+            index_add(row["chat_id"], row["video_id"], vector)
+        done += len(batch)
+        spent += cost
+    log.info("Векторы пересчитаны: %s шт., $%.4f", done, spent)
+    return True
 
 
 async def _notify_admin(bot, admin_id: int, text: str) -> None:
@@ -863,6 +977,9 @@ async def worker(bot, admin_id: int) -> None:
             "текста для эмбеддинга взять неоткуда, все видео будут пропущены"
         )
 
+    loop = asyncio.get_running_loop()
+    reindexed, next_reindex = False, 0.0
+
     while True:
         job = None
         try:
@@ -886,6 +1003,11 @@ async def worker(bot, admin_id: int) -> None:
                     await asyncio.sleep(300)
                     continue
 
+            # Сменился способ расчёта векторов — сначала возвращаем в поиск старое
+            if not reindexed and loop.time() >= next_reindex:
+                reindexed = await reindex_stale()
+                next_reindex = loop.time() + REINDEX_RETRY_SEC
+
             job = await asyncio.to_thread(next_pending_job)
 
             if job is None:
@@ -900,7 +1022,8 @@ async def worker(bot, admin_id: int) -> None:
 
             if "error" in result:
                 exhausted = await asyncio.to_thread(
-                    mark_job_failed, job["id"], result["error"], result["cost"]
+                    mark_job_failed, job["id"], result["error"], result["cost"],
+                    result.get("transcript"), result.get("caption"),
                 )
                 if exhausted:
                     log.warning("Видео %s: попытки исчерпаны, нужен /embed_retry",
@@ -913,6 +1036,8 @@ async def worker(bot, admin_id: int) -> None:
                         f"Последняя ошибка: <code>{result['error'][:200]}</code>\n"
                         f"Проверь баланс OpenRouter и доступность моделей."
                     ))
+                # Без паузы короткий сбой сжигал бы все попытки за секунды
+                await asyncio.sleep(min(300, 10 * 2 ** min(_consecutive_failures - 1, 5)))
                 continue
 
             if "skip" in result:
@@ -928,7 +1053,7 @@ async def worker(bot, admin_id: int) -> None:
 
             # Ищем похожее ДО добавления в индекс, чтобы не найти самого себя.
             # Порог 1.0 (по умолчанию) = автоподсказка выключена полностью.
-            # Понизь EMBED_SIMILAR_THRESHOLD до ~0.85, чтобы включить.
+            # Понизь EMBED_SIMILAR_THRESHOLD до ~0.90, чтобы включить.
             if similar_callback is not None and SIMILAR_NOTIFY_THRESHOLD < 1.0:
                 try:
                     nearest = _search_vector(job["chat_id"], vector, 1)

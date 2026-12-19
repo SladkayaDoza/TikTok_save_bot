@@ -1,3 +1,4 @@
+import glob
 import logging
 import os
 import shutil
@@ -5,7 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 from sqlalchemy import (
     create_engine, Column, Integer, BigInteger, String, DateTime, Float,
-    LargeBinary, Text, func
+    LargeBinary, Text, func, or_
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -480,6 +481,10 @@ def next_pending_job() -> dict | None:
             "media_path": job.media_path,
             "kind": job.kind,
             "attempts": job.attempts,
+            # Уже оплаченное в прошлую попытку: None — шаг не выполнен,
+            # "" — выполнен, но текста нет (тишина, пустой ответ)
+            "transcript": job.transcript,
+            "visual_caption": job.visual_caption,
         }
     except Exception as e:
         session.rollback()
@@ -518,8 +523,14 @@ def save_embedding_result(job_id: int, transcript: str, visual_caption: str,
         session.close()
 
 
-def mark_job_failed(job_id: int, error: str, cost_usd: float = 0.0) -> bool:
-    """Помечает задачу неудачной. Возвращает True, если попытки исчерпаны."""
+def mark_job_failed(job_id: int, error: str, cost_usd: float = 0.0,
+                    transcript: str | None = None,
+                    visual_caption: str | None = None) -> bool:
+    """Помечает задачу неудачной. Возвращает True, если попытки исчерпаны.
+
+    Готовые транскрипт и описание сохраняем: за них уже заплачено, и
+    следующая попытка (или /embed_retry) возьмёт их отсюда.
+    """
     session = Session()
     try:
         job = session.query(VideoEmbedding).filter_by(id=job_id).first()
@@ -528,6 +539,10 @@ def mark_job_failed(job_id: int, error: str, cost_usd: float = 0.0) -> bool:
 
         job.error = (error or "")[:500]
         job.cost_usd = (job.cost_usd or 0.0) + (cost_usd or 0.0)
+        if transcript is not None:
+            job.transcript = transcript
+        if visual_caption is not None:
+            job.visual_caption = visual_caption
         exhausted = (job.attempts or 0) >= MAX_EMBED_ATTEMPTS
         job.status = "failed" if exhausted else "pending"
         if exhausted:
@@ -564,6 +579,71 @@ def mark_job_skipped(job_id: int, reason: str, cost_usd: float = 0.0) -> None:
         logging.error(f"Failed to mark job {job_id} skipped: {e}")
     finally:
         session.close()
+
+
+def load_stale_embeddings(recipe: str) -> list[dict]:
+    """Готовые ролики, чей вектор посчитан по другому рецепту.
+
+    Текст (doc_text) сохранён, поэтому пересчитать вектор можно без видео,
+    распознавания речи и описания кадров — это доли цента.
+    """
+    session = Session()
+    try:
+        rows = (
+            session.query(VideoEmbedding.id, VideoEmbedding.video_id,
+                          VideoEmbedding.chat_id, VideoEmbedding.doc_text)
+            .filter(VideoEmbedding.status == "done",
+                    VideoEmbedding.doc_text.isnot(None),
+                    VideoEmbedding.doc_text != "",
+                    or_(VideoEmbedding.vector_recipe.is_(None),
+                        VideoEmbedding.vector_recipe != recipe))
+            .order_by(VideoEmbedding.id.desc())     # свежее вернётся в поиск первым
+            .all()
+        )
+        return [{"id": r.id, "video_id": r.video_id, "chat_id": r.chat_id,
+                 "doc_text": r.doc_text} for r in rows]
+    finally:
+        session.close()
+
+
+def save_reindexed(items: list[tuple[int, bytes]], dim: int, model: str,
+                   recipe: str, cost_each: float) -> None:
+    """Записывает пересчитанные векторы: [(id задачи, вектор), ...]."""
+    session = Session()
+    try:
+        for job_id, blob in items:
+            session.query(VideoEmbedding).filter_by(id=job_id).update({
+                "embedding": blob, "embedding_dim": dim, "embed_model": model,
+                "vector_recipe": recipe,
+                "cost_usd": func.coalesce(VideoEmbedding.cost_usd, 0.0) + cost_each,
+            }, synchronize_session=False)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def backup_before_reindex() -> str:
+    """Копия базы перед пересчётом векторов — чтобы откат на старую версию
+    бота не оставил его без поиска.
+
+    Копия одна: пересчёт после сбоя повторяется каждые 10 минут, и новая
+    копия на каждую попытку забила бы диск.
+    """
+    existing = sorted(glob.glob(f"{glob.escape(DB_PATH)}.bak-reindex-*"))
+    if existing:
+        return existing[0]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = f"{DB_PATH}.bak-reindex-{stamp}"
+    src, dst = sqlite3.connect(DB_PATH), sqlite3.connect(path)
+    try:
+        src.backup(dst)      # корректная копия даже при идущей записи
+    finally:
+        dst.close()
+        src.close()
+    return path
 
 
 def load_embeddings(chat_id: int = None) -> list[dict]:

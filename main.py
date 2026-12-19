@@ -39,6 +39,7 @@ from database import (
 )
 import embedding
 import transcription
+import reddit_client
 from bot_settings import Setting, SettingsStore
 from telegram_session import CompatibleTelegramSession
 
@@ -270,6 +271,8 @@ URL_REGEX = re.compile(
     r'(https?://(?:www\.)?(?:'
     r'(?:youtube\.com|youtu\.be|tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com|instagram\.com)[^\s]+'
     r'|(?:mobile\.)?(?:x|twitter)\.com/[^\s]+'
+    r'|(?:(?:old|new|m)\.)?reddit\.com/(?:r/[^/\s]+/)?(?:comments|s)/[^\s]+'
+    r'|redd\.it/[^\s]+'
     r'))'
 )
 
@@ -307,6 +310,9 @@ class TikTokContent:
     photo_total: int = 0                  # Сколько фото в посте (для «скачано N из M»)
     video_file: str | None = None         # Видео уже скачано сюда (свой парсер TikTok)
     via: str = ""                         # Кто разобрал: tiktok_page | tikwm | fxtwitter
+    ytdlp_url: str | None = None          # Что качать yt-dlp вместо исходной ссылки (Reddit)
+    caption: str | None = None            # Подпись к медиа (заголовок поста Reddit)
+    text_html: str | None = None          # Текстовый пост: карточка вместо медиа
 
 
 def extract_video_source_id(url: str) -> str | None:
@@ -332,6 +338,11 @@ def extract_video_source_id(url: str) -> str | None:
     m = re.search(r'instagram\.com/(?:reel|p)/([\w-]+)', url)
     if m:
         return f"instagram:{m.group(1)}"
+
+    # Reddit: /comments/ID или redd.it/ID
+    reddit_id = reddit_client.post_id_from_url(url)
+    if reddit_id:
+        return f"reddit:{reddit_id}"
 
     # X / Twitter: /status/1234567890 — один и тот же твит на x.com и twitter.com
     m = TWITTER_STATUS_REGEX.search(url)
@@ -1024,6 +1035,65 @@ async def analyze_instagram_content(url: str) -> TikTokContent:
     return result
 
 
+async def analyze_reddit_content(url: str) -> TikTokContent:
+    """Пост Reddit через официальный API: картинки/галерея — качаем сами,
+    видео и внешние ссылки — отдаём yt-dlp, текст — карточкой."""
+    result = TikTokContent(via="reddit")
+    if not reddit_client.is_configured():
+        raise RuntimeError("Reddit не настроен: нужны REDDIT_CLIENT_ID и REDDIT_CLIENT_SECRET в .env")
+
+    session = await get_http_session()
+    post_id = reddit_client.post_id_from_url(url)
+    if not post_id:
+        full = await reddit_client.resolve_share_link(session, url)
+        post_id = reddit_client.post_id_from_url(full or "")
+        if not post_id:
+            raise RuntimeError("не удалось раскрыть короткую ссылку Reddit — пришли полную ссылку на пост")
+
+    post = await reddit_client.fetch_post(session, post_id)
+    if not post:
+        raise RuntimeError("Reddit API не отдал пост (удалён, приватный сабреддит или нет доступа)")
+
+    info = reddit_client.parse_post(post)
+    result.video_source_id = f"reddit:{post_id}"
+    title = html.escape(info["title"][:300])
+    sub = html.escape(info["subreddit"])
+    result.caption = f"<b>{title}</b>" + (f"\n{sub}" if sub else "")
+    result.direct_url = info["permalink"]
+
+    if info["kind"] == "images":
+        async def fetch(index: int, kind: str, media_url: str) -> str | None:
+            if kind == "video":
+                path = os.path.join(TEMP_DIR, f"rdvid_{uuid.uuid4()}.mp4")
+                return path if await download_video_direct(media_url, path) else None
+            paths = await _download_image_list([media_url], "reddit")
+            return paths[0] if paths else None
+
+        results = await asyncio.gather(*(fetch(i, k, u) for i, (k, u) in enumerate(info["items"])))
+        result.photo_paths = [p for p in results if p]
+        result.photo_total = len(info["items"])
+        result.content_type = "photos"
+        logging.info(f"Reddit post {post_id}: {len(result.photo_paths)}/{len(info['items'])} файлов")
+    elif info["kind"] in ("video", "external"):
+        result.ytdlp_url = info["ytdlp_url"]   # DASH v.redd.it склеит yt-dlp
+        logging.info(f"Reddit post {post_id}: {info['kind']} → yt-dlp")
+    else:
+        parts = [f"<h3>{title}</h3>"]
+        if sub:
+            parts.append(f"<p><i>{sub}</i></p>")
+        text = info["text"]
+        if text:
+            short = html.escape(text[:1500]) + ("…" if len(text) > 1500 else "")
+            parts.append(f"<p>{short.replace(chr(10), '<br/>')}</p>")
+        if info["link"]:
+            link = html.escape(info["link"])
+            parts.append(f"<p>🔗 <a href=\"{link}\">{html.escape(get_domain_name(info['link']))}</a></p>")
+        parts.append(f"<p><a href=\"{html.escape(info['permalink'])}\">Открыть на Reddit</a></p>")
+        result.content_type = "text"
+        result.text_html = "\n".join(parts)
+    return result
+
+
 def _album_media(path: str, **kwargs):
     """InputMedia для альбома: видео или фото — по расширению файла."""
     if path.lower().endswith((".mp4", ".mov", ".webm")):
@@ -1127,6 +1197,7 @@ async def cmd_setup(message: Message):
         "  <li><b>YouTube</b> (видеоролики и Shorts)</li>\n"
         "  <li><b>Instagram</b> (Reels и публикации)</li>\n"
         "  <li><b>X / Twitter</b> (видео и фото из твитов)</li>\n"
+        "  <li><b>Reddit</b> (видео, картинки, галереи, текст) — если заданы ключи API</li>\n"
         "</ul>\n"
         "<p>Используйте команду <code>/disable</code> для отключения автоматической загрузки.</p>"
     )
@@ -1336,6 +1407,7 @@ async def process_url(message: Message, url: str):
     is_tiktok = bool(TIKTOK_URL_REGEX.match(url))
     is_twitter = bool(TWITTER_STATUS_REGEX.match(url))
     is_instagram_post = bool(INSTAGRAM_POST_REGEX.match(url))
+    is_reddit = bool(reddit_client.POST_URL_REGEX.match(url))
     # Короткая ссылка vt./vm.tiktok.com: раскрываем сами (~0.3 с) — так ID
     # известен сразу (дубликат и кэш срабатывают до tikwm), а tikwm
     # по полной ссылке отвечает быстрее.
@@ -1400,9 +1472,17 @@ async def process_url(message: Message, url: str):
 
     photo_files = []  # для TikTok фото — будем чистить в finally
     direct_url_to_save = None  # Прямая ссылка для сохранения в БД
+    content = None  # результат анализа (TikTok/X/Instagram/Reddit), если он был
+    post_caption = None  # заголовок поста (Reddit) — идёт в подпись перед «повторчиком»
 
-    # Формируем shame-подпись для дубликатов: со ссылкой на первое такое видео в чате
+    # Подпись к медиа: заголовок поста + shame-подпись для дубликатов
+    # (со ссылкой на первое такое видео в чате)
     def _build_shame_caption() -> str | None:
+        shame = _shame_lines()
+        blocks = [b for b in (post_caption, shame) if b]
+        return "\n\n".join(blocks) or None
+
+    def _shame_lines() -> str | None:
         if not is_duplicate or not duplicate_info:
             return None
         parts = ["Аяйайай бака, скинул повторчик)"]
@@ -1468,7 +1548,7 @@ async def process_url(message: Message, url: str):
             except Exception as cache_err:
                 logging.warning(f"Cached file_id failed for {video_source_id}: {cache_err}")
 
-        if is_tiktok or is_twitter or is_instagram_post:
+        if is_tiktok or is_twitter or is_instagram_post or is_reddit:
             _bg_status((
                     "<h3>📥 Загрузка медиа</h3>\n"
                     "<p>Статус: 🔍 <b>Определение типа контента...</b></p>\n"
@@ -1479,10 +1559,13 @@ async def process_url(message: Message, url: str):
                 content = await analyze_tiktok_content(url, output_path)
             elif is_twitter:
                 content = await analyze_twitter_content(url)
+            elif is_reddit:
+                content = await analyze_reddit_content(url)
             else:
                 content = await analyze_instagram_content(url)
             direct_url_to_save = content.direct_url
             mark(content.via or ("tikwm" if is_tiktok else "fxtwitter" if is_twitter else "instagram"))
+            post_caption = content.caption
 
             # Если API дал video_source_id (работает для коротких ссылок vm.tiktok.com)
             if not video_source_id and content.video_source_id:
@@ -1491,6 +1574,15 @@ async def process_url(message: Message, url: str):
                     duplicate_info = find_duplicate(message.chat.id, video_source_id)
                     if duplicate_info:
                         is_duplicate = True
+
+            # --- ТЕКСТОВЫЙ ПОСТ (Reddit): карточка вместо медиа ---
+            if content.content_type == "text" and content.text_html:
+                await _flush_status()
+                await bot.delete_message(chat_id=message.chat.id, message_id=status_msg_id)
+                await send_rich_message(message.chat.id, content.text_html,
+                                        reply_to_message_id=message.message_id)
+                mark("text")
+                return
 
             # --- ФОТО ---
             if content.content_type == "photos" and content.photo_paths:
@@ -1638,8 +1730,11 @@ async def process_url(message: Message, url: str):
                 f"<p>Источник: <a href=\"{escaped_url}\">{domain}</a></p>"
         ))
 
+        # Reddit отдаёт не ссылку на пост, а сам DASH-манифест v.redd.it
+        # (или внешнюю ссылку на YouTube/Imgur) — yt-dlp качает её
+        ytdlp_target = content.ytdlp_url if content is not None and content.ytdlp_url else url
         await asyncio.wait_for(
-            asyncio.to_thread(download_video, url, output_path),
+            asyncio.to_thread(download_video, ytdlp_target, output_path),
             timeout=180,
         )
 
@@ -2061,6 +2156,7 @@ _PLATFORM_NAMES = {
     "tiktok": "TikTok",
     "youtube": "YouTube",
     "instagram": "Instagram",
+    "reddit": "Reddit",
     "twitter": "X (Twitter)",
 }
 
@@ -2585,6 +2681,10 @@ settings_store = SettingsStore([
     Setting("VLM_POLICY", "Описание кадров (VLM)", embedding, "VLM_POLICY",
             [("always", "всегда"), ("no_speech", "только без речи"), ("never", "❌ никогда")],
             "главный рычаг стоимости поиска; «всегда» — точнее всего"),
+    Setting("VLM_MODEL", "Модель описания", embedding, "VLM_MODEL",
+            [("meta/muse-ember-1.1", "Muse Ember"),
+             ("google/gemini-3.5-flash-lite", "Gemini Flash-Lite")],
+            "Ember ~$0.0003 за ролик, Gemini ~$0.001; по поиску в замере равны"),
     Setting("VLM_FRAMES", "Кадров в VLM", embedding, "VLM_FRAMES",
             [(4, "4"), (6, "6"), (8, "8"), (2, "2")],
             "больше кадров — точнее описание, но дороже"),
@@ -2593,10 +2693,12 @@ settings_store = SettingsStore([
              (0.0, "без лимита")],
             "при исчерпании индексация встаёт, видео качаются как обычно"),
     Setting("EMBED_SIMILAR_THRESHOLD", "Подсказка «похоже»", embedding, "SIMILAR_NOTIFY_THRESHOLD",
-            [(1.0, "❌ выкл"), (0.9, "от 90%"), (0.85, "от 85%"), (0.8, "от 80%")],
+            [(1.0, "❌ выкл"), (0.95, "от 95%"), (0.93, "от 93%"), (0.9, "от 90%")],
             "бот сам подписывает ссылку на похожий ролик"),
-    Setting("EMBED_FIND_MIN_SCORE", "Порог выдачи /find", embedding, "FIND_MIN_SCORE",
-            [(0.2, "0.20"), (0.25, "0.25"), (0.3, "0.30"), (0.1, "0.10"), (0.15, "0.15")],
+    # Ключ новый: после смены рецепта векторов шкала сдвинулась (0.20 → 0.40),
+    # и значение, сохранённое под старым ключом, означало бы уже другое
+    Setting("EMBED_FIND_MIN_SCORE_P1", "Порог выдачи /find", embedding, "FIND_MIN_SCORE",
+            [(0.4, "0.40"), (0.45, "0.45"), (0.5, "0.50"), (0.3, "0.30"), (0.35, "0.35")],
             "результаты ниже порога не показываются"),
 ])
 
@@ -2680,6 +2782,9 @@ async def handle_message(message: Message):
 
     # Ищем все ссылки на поддерживаемые площадки
     urls = URL_REGEX.findall(message.text)
+    if not reddit_client.is_configured():
+        # Без ключей API Reddit скачать нельзя — молча пропускаем такие ссылки
+        urls = [u for u in urls if not reddit_client.POST_URL_REGEX.match(u)]
     if not urls:
         return
 
